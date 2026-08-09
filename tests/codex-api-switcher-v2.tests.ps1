@@ -1938,6 +1938,32 @@ function Get-V2MarkedTextSpan {
     return $Text.Substring($start, $end - $start)
 }
 
+function Join-V2LinesWithEndings {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Lines,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Endings
+    )
+    Assert-V2Equal @($Lines).Count @($Endings).Count 'line-ending fixture count mismatch'
+    $builder = [Text.StringBuilder]::new()
+    for ($index = 0; $index -lt $Lines.Count; $index++) {
+        [void]$builder.Append($Lines[$index])
+        [void]$builder.Append($Endings[$index])
+    }
+    return $builder.ToString()
+}
+
+function Insert-V2TextBeforeFirstTomlTable {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Insertion,
+        [Parameter(Mandatory = $true)][string]$Newline
+    )
+    $match = [regex]::Match($Text, '(?m)^[ \t]*\[')
+    if ($match.Success) { return $Text.Insert($match.Index, $Insertion) }
+    $prefix = if ($Text.Length -gt 0 -and -not ($Text.EndsWith("`n") -or $Text.EndsWith("`r"))) { $Newline } else { '' }
+    return $Text + $prefix + $Insertion
+}
+
 function Assert-V2MultilineTomlKindSurvivesEveryProviderTransition {
     param([Parameter(Mandatory = $true)][ValidateSet('Basic','Literal')][string]$Kind)
     $newline = "`r`n"
@@ -1950,10 +1976,13 @@ function Assert-V2MultilineTomlKindSurvivesEveryProviderTransition {
         $assignmentLines = @(
             $assignmentStart,
             'basic_assignment = """opening basic content with \"quoted\" text and \\backslash',
+            'escaped basic delimiter \""" remains inside the string',
             'model = "embedded-basic-model"',
             'model_provider = "embedded-basic-provider"',
             'model_catalog_json = "embedded-basic-catalog.json"',
             'closing basic assignment content""" # outside basic comment contains """',
+            'same_line_basic = """model_provider = embedded-same-line"""',
+            'after_basic_close = "kept"',
             $assignmentEnd
         )
         $headerLines = @(
@@ -1963,7 +1992,10 @@ function Assert-V2MultilineTomlKindSurvivesEveryProviderTransition {
             'model_provider = "embedded-basic-header-provider"',
             'model_catalog_json = "embedded-basic-header-catalog.json"',
             '[table]',
+            '[model_providers.lanyi]',
+            '[model_providers.deepseek]',
             'closing basic header content""" # outside basic header comment contains """',
+            '# outside comment contains """ but does not reopen a string',
             $headerEnd
         )
     }
@@ -1975,6 +2007,8 @@ function Assert-V2MultilineTomlKindSurvivesEveryProviderTransition {
             'model_provider = "embedded-literal-provider"',
             'model_catalog_json = "embedded-literal-catalog.json"',
             "closing literal assignment content''' # outside literal comment contains '''",
+            "same_line_literal = '''model_provider = embedded-same-line'''",
+            'after_literal_close = "kept"',
             $assignmentEnd
         )
         $headerLines = @(
@@ -1984,33 +2018,38 @@ function Assert-V2MultilineTomlKindSurvivesEveryProviderTransition {
             'model_provider = "embedded-literal-header-provider"',
             'model_catalog_json = "embedded-literal-header-catalog.json"',
             '[table]',
+            '[model_providers.lanyi]',
+            '[model_providers.deepseek]',
             "closing literal header content''' # outside literal header comment contains '''",
+            "# outside comment contains ''' but does not reopen a string",
             $headerEnd
         )
     }
 
-    foreach ($target in @('LanYi','DeepSeek','Codex')) {
-        $routeLines = if ($target -eq 'Codex') {
-            @('model = "o4-mini"', 'model_provider = "lanyi"')
-        }
-        else { @('model = "o4-mini"') }
-        $config = [string]::Join($newline, @($routeLines) + @($assignmentLines) + @('[fixture_table]') + @($headerLines) + @('enabled = true')) + $newline
-        $testHome = New-V2TestHome $config
-        try {
-            $configPath = Join-Path $testHome 'config.toml'
-            $before = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
-            $assignmentBefore = Get-V2MarkedTextSpan -Text $before -StartMarker $assignmentStart -EndMarker $assignmentEnd
-            $headerBefore = Get-V2MarkedTextSpan -Text $before -StartMarker $headerStart -EndMarker $headerEnd
+    foreach ($source in @('Codex','LanYi','DeepSeek')) {
+        foreach ($target in @('LanYi','DeepSeek','Codex')) {
+            $testHome = New-V2TestHome "model = `"o4-mini`"$newline"
+            try {
+                Initialize-V2TransitionSource -CodexHome $testHome -Mode $source
+                $configPath = Join-Path $testHome 'config.toml'
+                $base = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
+                $insertion = [string]::Join($newline, @($assignmentLines) + @($headerLines)) + $newline
+                $config = Insert-V2TextBeforeFirstTomlTable -Text $base -Insertion $insertion -Newline $newline
+                Write-TestUtf8NoBom $configPath $config
+                $before = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
+                $assignmentBefore = Get-V2MarkedTextSpan -Text $before -StartMarker $assignmentStart -EndMarker $assignmentEnd
+                $headerBefore = Get-V2MarkedTextSpan -Text $before -StartMarker $headerStart -EndMarker $headerEnd
 
-            Invoke-V2TargetTransition -CodexHome $testHome -Mode $target | Out-Null
+                Invoke-V2TargetTransition -CodexHome $testHome -Mode $target | Out-Null
 
-            $after = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
-            $headerAfter = Get-V2MarkedTextSpan -Text $after -StartMarker $headerStart -EndMarker $headerEnd
-            Assert-V2Equal $headerBefore $headerAfter "$target changed $Kind multiline header-looking content or its line endings"
-            $assignmentAfter = Get-V2MarkedTextSpan -Text $after -StartMarker $assignmentStart -EndMarker $assignmentEnd
-            Assert-V2Equal $assignmentBefore $assignmentAfter "$target changed $Kind multiline assignment-looking content or its line endings"
+                $after = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
+                $headerAfter = Get-V2MarkedTextSpan -Text $after -StartMarker $headerStart -EndMarker $headerEnd
+                Assert-V2Equal $headerBefore $headerAfter "$source->$target changed $Kind multiline header-looking content or its line endings"
+                $assignmentAfter = Get-V2MarkedTextSpan -Text $after -StartMarker $assignmentStart -EndMarker $assignmentEnd
+                Assert-V2Equal $assignmentBefore $assignmentAfter "$source->$target changed $Kind multiline assignment-looking content or its line endings"
+            }
+            finally { Remove-Item -LiteralPath $testHome -Recurse -Force }
         }
-        finally { Remove-Item -LiteralPath $testHome -Recurse -Force }
     }
 }
 
@@ -2060,6 +2099,48 @@ function Test-MultilineManagedValuesAreReplacedAsWholeSpans {
                     Assert-V2 ($null -ne $status.Model) "$target model missing after replacing $kind multiline managed values"
                     Assert-V2Equal $null $status.ModelCatalogJson "$target catalog remained after replacing $kind multiline managed values"
                 }
+            }
+            finally { Remove-Item -LiteralPath $testHome -Recurse -Force }
+        }
+    }
+}
+
+function Test-MultilineSpansPreserveOriginalLineEndings {
+    $lines = @(
+        'model = "o4-mini"',
+        '# line-ending-span-start',
+        'unrelated = """opening',
+        'model = "embedded-model"',
+        '[model_providers.deepseek]',
+        'closing"""',
+        'after_close = "kept"',
+        '# line-ending-span-end',
+        '[fixture_table]',
+        'enabled = true'
+    )
+    $styles = @(
+        [pscustomobject]@{ Name='LF'; Endings=@("`n","`n","`n","`n","`n","`n","`n","`n","`n","`n"); HasFinal=$true },
+        [pscustomobject]@{ Name='Mixed'; Endings=@("`r`n","`n","`r`n","`n","`n","`r`n","`n","`r`n","`n","`r`n"); HasFinal=$true },
+        [pscustomobject]@{ Name='NoFinal'; Endings=@("`r`n","`r`n","`r`n","`r`n","`r`n","`r`n","`r`n","`r`n","`r`n",''); HasFinal=$false }
+    )
+    foreach ($style in $styles) {
+        foreach ($target in @('LanYi','DeepSeek','Codex')) {
+            $config = Join-V2LinesWithEndings -Lines $lines -Endings $style.Endings
+            $testHome = New-V2TestHome $config
+            try {
+                $configPath = Join-Path $testHome 'config.toml'
+                $before = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
+                $spanBefore = Get-V2MarkedTextSpan -Text $before -StartMarker '# line-ending-span-start' -EndMarker '# line-ending-span-end'
+                $bytesBefore = [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($spanBefore))
+
+                Invoke-V2TargetTransition -CodexHome $testHome -Mode $target | Out-Null
+
+                $after = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
+                $spanAfter = Get-V2MarkedTextSpan -Text $after -StartMarker '# line-ending-span-start' -EndMarker '# line-ending-span-end'
+                $bytesAfter = [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($spanAfter))
+                Assert-V2Equal $bytesBefore $bytesAfter "$target changed $($style.Name) multiline span bytes"
+                $hasFinal = $after.EndsWith("`n") -or $after.EndsWith("`r")
+                Assert-V2Equal $style.HasFinal $hasFinal "$target changed $($style.Name) final-newline presence"
             }
             finally { Remove-Item -LiteralPath $testHome -Recurse -Force }
         }
@@ -2312,6 +2393,7 @@ $tests = @(
     'Test-MultilineBasicStringsSurviveEveryProviderTransition',
     'Test-MultilineLiteralStringsSurviveEveryProviderTransition',
     'Test-MultilineManagedValuesAreReplacedAsWholeSpans',
+    'Test-MultilineSpansPreserveOriginalLineEndings',
     'Test-FullNinePairTransitionMatrixAndSameModeRules',
     'Test-GeneratedArtifactsAreNoBomAndSecretsStayAbsent',
     'Test-LatestBackupStopsAtFirstValidNewestCandidate'

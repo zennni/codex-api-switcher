@@ -218,12 +218,61 @@ function Get-CodexTomlTopLevelValue {
     return $null
 }
 
-function Set-CodexTomlTopLevelValue {
-    param([string[]]$Lines, [string]$Name, [string]$Value)
-    $result = [Collections.Generic.List[string]]::new(); $inside = $false; $inserted = $false
+function ConvertFrom-CodexTomlTextRecords {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    $records = [Collections.Generic.List[object]]::new()
+    $start = 0
+    foreach ($match in [regex]::Matches($Text, "`r`n|`n|`r")) {
+        $records.Add([pscustomobject]@{
+            Text = $Text.Substring($start, $match.Index - $start)
+            Ending = $match.Value
+        })
+        $start = $match.Index + $match.Length
+    }
+    if ($start -lt $Text.Length) {
+        $records.Add([pscustomobject]@{ Text = $Text.Substring($start); Ending = '' })
+    }
+    return $records.ToArray()
+}
+
+function ConvertTo-CodexTomlTextFromRecords {
+    param([AllowEmptyCollection()][object[]]$Records)
+    $builder = [Text.StringBuilder]::new()
+    foreach ($record in @($Records)) {
+        [void]$builder.Append([string]$record.Text)
+        [void]$builder.Append([string]$record.Ending)
+    }
+    return $builder.ToString()
+}
+
+function ConvertTo-CodexTomlRecordsFromLines {
+    param([AllowEmptyCollection()][string[]]$Lines)
+    return @($Lines | ForEach-Object { [pscustomobject]@{ Text = [string]$_; Ending = '' } })
+}
+
+function Copy-CodexTomlRecord {
+    param([Parameter(Mandatory)][psobject]$Record)
+    return [pscustomobject]@{ Text = [string]$Record.Text; Ending = [string]$Record.Ending }
+}
+
+function Get-CodexTomlDefaultLineEnding {
+    param([AllowEmptyCollection()][object[]]$Records)
+    foreach ($record in @($Records)) {
+        if (-not [string]::IsNullOrEmpty([string]$record.Ending)) { return [string]$record.Ending }
+    }
+    return [Environment]::NewLine
+}
+
+function Set-CodexTomlTopLevelRecordValue {
+    param([AllowEmptyCollection()][object[]]$Records, [string]$Name, [string]$Value)
+    $recordsArray = @($Records)
+    $result = [Collections.Generic.List[object]]::new(); $inside = $false; $inserted = $false
     $lexicalState = [pscustomobject]@{ MultilineString = $null }
     $droppingManagedMultiline = $false
-    foreach ($line in $Lines) {
+    $defaultEnding = Get-CodexTomlDefaultLineEnding -Records $recordsArray
+    $hadFinalEnding = $recordsArray.Count -gt 0 -and -not [string]::IsNullOrEmpty([string]$recordsArray[-1].Ending)
+    foreach ($record in $recordsArray) {
+        $line = [string]$record.Text
         $lineStartsOutside = Test-CodexTomlLineStartsOutsideMultilineString -Line $line -State $lexicalState
         if ($droppingManagedMultiline) {
             if ($null -eq $lexicalState.MultilineString) { $droppingManagedMultiline = $false }
@@ -231,25 +280,35 @@ function Set-CodexTomlTopLevelValue {
         }
         $header = if (-not $inside -and $lineStartsOutside) { Get-CodexTomlTableHeader -Line $line } else { $null }
         if ($header) {
-            if (-not $inserted) { $result.Add("$Name = $Value"); $inserted = $true }
+            if (-not $inserted) {
+                $result.Add([pscustomobject]@{ Text = "$Name = $Value"; Ending = $defaultEnding })
+                $inserted = $true
+            }
             $inside = $true
         }
         if (-not $inside -and $lineStartsOutside -and (Test-CodexTomlTopLevelName -Line $line -Name $Name)) {
             if ($null -ne $lexicalState.MultilineString) { $droppingManagedMultiline = $true }
             continue
         }
-        $result.Add($line)
+        $result.Add((Copy-CodexTomlRecord -Record $record))
     }
-    if (-not $inserted) { $result.Add("$Name = $Value") }
+    if (-not $inserted) {
+        if ($result.Count -gt 0 -and [string]::IsNullOrEmpty([string]$result[$result.Count - 1].Ending)) {
+            $result[$result.Count - 1].Ending = $defaultEnding
+        }
+        $newEnding = if ($hadFinalEnding) { $defaultEnding } else { '' }
+        $result.Add([pscustomobject]@{ Text = "$Name = $Value"; Ending = $newEnding })
+    }
     return $result.ToArray()
 }
 
-function Remove-CodexTomlTopLevelValue {
-    param([string[]]$Lines, [string]$Name)
-    $result = [Collections.Generic.List[string]]::new(); $inside = $false
+function Remove-CodexTomlTopLevelRecordValue {
+    param([AllowEmptyCollection()][object[]]$Records, [string]$Name)
+    $result = [Collections.Generic.List[object]]::new(); $inside = $false
     $lexicalState = [pscustomobject]@{ MultilineString = $null }
     $droppingManagedMultiline = $false
-    foreach ($line in $Lines) {
+    foreach ($record in @($Records)) {
+        $line = [string]$record.Text
         $lineStartsOutside = Test-CodexTomlLineStartsOutsideMultilineString -Line $line -State $lexicalState
         if ($droppingManagedMultiline) {
             if ($null -eq $lexicalState.MultilineString) { $droppingManagedMultiline = $false }
@@ -260,9 +319,33 @@ function Remove-CodexTomlTopLevelValue {
             if ($null -ne $lexicalState.MultilineString) { $droppingManagedMultiline = $true }
             continue
         }
-        $result.Add($line)
+        $result.Add((Copy-CodexTomlRecord -Record $record))
     }
     return $result.ToArray()
+}
+
+function Set-CodexTomlTopLevelValue {
+    param([string[]]$Lines, [string]$Name, [string]$Value)
+    $records = Set-CodexTomlTopLevelRecordValue -Records (ConvertTo-CodexTomlRecordsFromLines -Lines $Lines) -Name $Name -Value $Value
+    return @($records | ForEach-Object { [string]$_.Text })
+}
+
+function Remove-CodexTomlTopLevelValue {
+    param([string[]]$Lines, [string]$Name)
+    $records = Remove-CodexTomlTopLevelRecordValue -Records (ConvertTo-CodexTomlRecordsFromLines -Lines $Lines) -Name $Name
+    return @($records | ForEach-Object { [string]$_.Text })
+}
+
+function Set-CodexTomlTextTopLevelValue {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [string]$Name, [string]$Value)
+    $records = Set-CodexTomlTopLevelRecordValue -Records (ConvertFrom-CodexTomlTextRecords -Text $Text) -Name $Name -Value $Value
+    return ConvertTo-CodexTomlTextFromRecords -Records $records
+}
+
+function Remove-CodexTomlTextTopLevelValue {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [string]$Name)
+    $records = Remove-CodexTomlTopLevelRecordValue -Records (ConvertFrom-CodexTomlTextRecords -Text $Text) -Name $Name
+    return ConvertTo-CodexTomlTextFromRecords -Records $records
 }
 
 function Test-CodexTomlKeyPathSegmentsEqual {
@@ -276,22 +359,57 @@ function Test-CodexTomlKeyPathSegmentsEqual {
     return $true
 }
 
-function Remove-CodexTomlExactTable {
-    param([string[]]$Lines, [string]$ExactPath)
+function Remove-CodexTomlExactTableRecords {
+    param([AllowEmptyCollection()][object[]]$Records, [string]$ExactPath)
     $expectedPath = ConvertFrom-CodexTomlKeyPath -Text $ExactPath
     if (-not $expectedPath) { throw "Invalid exact TOML table path: $ExactPath" }
-    $result = [Collections.Generic.List[string]]::new(); $dropping = $false
+    $result = [Collections.Generic.List[object]]::new(); $dropping = $false
     $lexicalState = [pscustomobject]@{ MultilineString = $null }
-    foreach ($line in $Lines) {
+    foreach ($record in @($Records)) {
+        $line = [string]$record.Text
         $lineStartsOutside = Test-CodexTomlLineStartsOutsideMultilineString -Line $line -State $lexicalState
         $header = if ($lineStartsOutside) { Get-CodexTomlTableHeader -Line $line } else { $null }
         if ($header) {
             if ($dropping) { $dropping = $false }
             if ($header.Kind -eq 'Table' -and (Test-CodexTomlKeyPathSegmentsEqual -Left $header.Segments -Right $expectedPath.Segments)) { $dropping = $true; continue }
         }
-        if (-not $dropping) { $result.Add($line) }
+        if (-not $dropping) { $result.Add((Copy-CodexTomlRecord -Record $record)) }
     }
     return $result.ToArray()
+}
+
+function Remove-CodexTomlExactTable {
+    param([string[]]$Lines, [string]$ExactPath)
+    $records = Remove-CodexTomlExactTableRecords -Records (ConvertTo-CodexTomlRecordsFromLines -Lines $Lines) -ExactPath $ExactPath
+    return @($records | ForEach-Object { [string]$_.Text })
+}
+
+function Remove-CodexTomlTextExactTable {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text, [string]$ExactPath)
+    $records = Remove-CodexTomlExactTableRecords -Records (ConvertFrom-CodexTomlTextRecords -Text $Text) -ExactPath $ExactPath
+    return ConvertTo-CodexTomlTextFromRecords -Records $records
+}
+
+function Add-CodexTomlTextLines {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+        [AllowEmptyCollection()][string[]]$Lines
+    )
+    $records = [Collections.Generic.List[object]]::new()
+    foreach ($record in @(ConvertFrom-CodexTomlTextRecords -Text $Text)) {
+        $records.Add((Copy-CodexTomlRecord -Record $record))
+    }
+    $defaultEnding = Get-CodexTomlDefaultLineEnding -Records $records.ToArray()
+    $hadFinalEnding = $records.Count -gt 0 -and -not [string]::IsNullOrEmpty([string]$records[$records.Count - 1].Ending)
+    if ($records.Count -gt 0 -and [string]::IsNullOrEmpty([string]$records[$records.Count - 1].Ending) -and @($Lines).Count -gt 0) {
+        $records[$records.Count - 1].Ending = $defaultEnding
+    }
+    for ($index = 0; $index -lt @($Lines).Count; $index++) {
+        $isLast = $index -eq @($Lines).Count - 1
+        $ending = if ($isLast -and -not $hadFinalEnding) { '' } else { $defaultEnding }
+        $records.Add([pscustomobject]@{ Text = [string]$Lines[$index]; Ending = $ending })
+    }
+    return ConvertTo-CodexTomlTextFromRecords -Records $records.ToArray()
 }
 
 function Get-CodexTomlPython {

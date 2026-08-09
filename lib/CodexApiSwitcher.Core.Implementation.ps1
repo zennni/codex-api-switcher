@@ -123,6 +123,13 @@ function Write-ApiSwitcherUtf8NoBomText {
     [IO.File]::WriteAllText($Path, $Text, [Text.UTF8Encoding]::new($false))
 }
 
+function Read-ApiSwitcherUtf8Text {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $text = [IO.File]::ReadAllText($Path, [Text.UTF8Encoding]::new($false, $true))
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xfeff) { return $text.Substring(1) }
+    return $text
+}
+
 function Write-Utf8NoBomLines {
     param([string]$Path, [AllowEmptyCollection()][string[]]$Lines)
     $text = if (@($Lines).Count) { [string]::Join([Environment]::NewLine, @($Lines)) + [Environment]::NewLine } else { '' }
@@ -209,12 +216,12 @@ function Get-DeepSeekStagedConfigText {
     if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw "Missing config.toml at $configPath" }
     Test-TomlFile -Path $configPath | Out-Null
     $catalogValue = '"' + ([IO.Path]::GetFullPath($CatalogPath).Replace('\', '/')) + '"'
-    $lines = @(Get-Content -Encoding UTF8 -LiteralPath $configPath)
-    $lines = Remove-CodexTomlExactTable -Lines $lines -ExactPath 'model_providers.deepseek'
-    $lines = Set-CodexTomlTopLevelValue -Lines $lines -Name 'model' -Value '"deepseek-v4-flash"'
-    $lines = Set-CodexTomlTopLevelValue -Lines $lines -Name 'model_provider' -Value '"deepseek"'
-    $lines = Set-CodexTomlTopLevelValue -Lines $lines -Name 'model_catalog_json' -Value $catalogValue
-    return ([string]::Join([Environment]::NewLine, @($lines) + @(Get-DeepSeekProviderTomlLines)) + [Environment]::NewLine)
+    $text = Read-ApiSwitcherUtf8Text -Path $configPath
+    $text = Remove-CodexTomlTextExactTable -Text $text -ExactPath 'model_providers.deepseek'
+    $text = Set-CodexTomlTextTopLevelValue -Text $text -Name 'model' -Value '"deepseek-v4-flash"'
+    $text = Set-CodexTomlTextTopLevelValue -Text $text -Name 'model_provider' -Value '"deepseek"'
+    $text = Set-CodexTomlTextTopLevelValue -Text $text -Name 'model_catalog_json' -Value $catalogValue
+    return Add-CodexTomlTextLines -Text $text -Lines (Get-DeepSeekProviderTomlLines)
 }
 
 function Resolve-CodexNativeCommandPath {
@@ -346,12 +353,12 @@ function Set-LanYiMode {
     $state = Get-RouteStateForSwitch -CodexHome $CodexHome
     $model = Get-CodexDestinationModel -State $state -TargetMode lanyi
     $packagedSha256 = Get-FileSha256 -Path (Get-DeepSeekModelCatalogSourcePath)
-    $lines = @(Get-Content -Encoding UTF8 -LiteralPath $configPath)
-    $lines = Remove-CodexTomlExactTable -Lines $lines -ExactPath 'model_providers.lanyi'
-    $lines = Set-CodexTomlTopLevelValue -Lines $lines -Name 'model' -Value ('"' + $model + '"')
-    $lines = Set-CodexTomlTopLevelValue -Lines $lines -Name 'model_provider' -Value '"lanyi"'
-    $lines = Remove-CodexTomlTopLevelValue -Lines $lines -Name 'model_catalog_json'
-    $config = [string]::Join([Environment]::NewLine, @($lines) + @(Get-LanYiProviderTomlLines)) + [Environment]::NewLine
+    $config = Read-ApiSwitcherUtf8Text -Path $configPath
+    $config = Remove-CodexTomlTextExactTable -Text $config -ExactPath 'model_providers.lanyi'
+    $config = Set-CodexTomlTextTopLevelValue -Text $config -Name 'model' -Value ('"' + $model + '"')
+    $config = Set-CodexTomlTextTopLevelValue -Text $config -Name 'model_provider' -Value '"lanyi"'
+    $config = Remove-CodexTomlTextTopLevelValue -Text $config -Name 'model_catalog_json'
+    $config = Add-CodexTomlTextLines -Text $config -Lines (Get-LanYiProviderTomlLines)
     $state.last_completed_operation_id = [guid]::NewGuid().ToString()
     $deleteCatalog = $false
     $catalogDeleteSha256 = $null
@@ -425,11 +432,10 @@ function Set-CodexLoginMode {
     $state = Get-RouteStateForSwitch -CodexHome $CodexHome
     $model = Get-CodexDestinationModel -State $state -TargetMode codex
     $packagedSha256 = Get-FileSha256 -Path (Get-DeepSeekModelCatalogSourcePath)
-    $lines = @(Get-Content -Encoding UTF8 -LiteralPath $configPath)
-    $lines = Set-CodexTomlTopLevelValue -Lines $lines -Name 'model' -Value ('"' + $model + '"')
-    $lines = Remove-CodexTomlTopLevelValue -Lines $lines -Name 'model_provider'
-    $lines = Remove-CodexTomlTopLevelValue -Lines $lines -Name 'model_catalog_json'
-    $config = [string]::Join([Environment]::NewLine, @($lines)) + [Environment]::NewLine
+    $config = Read-ApiSwitcherUtf8Text -Path $configPath
+    $config = Set-CodexTomlTextTopLevelValue -Text $config -Name 'model' -Value ('"' + $model + '"')
+    $config = Remove-CodexTomlTextTopLevelValue -Text $config -Name 'model_provider'
+    $config = Remove-CodexTomlTextTopLevelValue -Text $config -Name 'model_catalog_json'
     $state.last_completed_operation_id = [guid]::NewGuid().ToString()
     $deleteCatalog = $false
     $catalogDeleteSha256 = $null
