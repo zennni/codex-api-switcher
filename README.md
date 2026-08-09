@@ -75,9 +75,9 @@ powershell -ExecutionPolicy Bypass -File .\codex-api-switcher.ps1 -StatusOnly
 7. 在用户环境中设置 `DEEPSEEK_API_KEY`
 0. 退出
 
-By default, the script accepts the full key from the clipboard or masked manual entry; it never prints the key and clears the clipboard after clipboard capture. Do not put real keys in issues, logs, examples, or commits.
+By default, the script accepts the full key from the clipboard or masked manual entry; it never prints the key and, after a successful save, clears the captured clipboard value only if the clipboard still contains that same value. If saving fails or the clipboard was changed, it is not blindly cleared. Do not put real keys in issues, logs, examples, or commits.
 
-脚本默认可从剪贴板读取完整密钥，也可使用掩码手动输入；它绝不会打印密钥，并会在从剪贴板获取后清空剪贴板。请勿将真实密钥放入议题、日志、示例或提交中。
+脚本默认可从剪贴板读取完整密钥，也可使用掩码手动输入；它绝不会打印密钥，并且仅在保存成功且剪贴板仍包含该相同值时清除已捕获的剪贴板值。若保存失败或剪贴板已被更改，则不会盲目清空。请勿将真实密钥放入议题、日志、示例或提交中。
 
 ## Safe workflow / 安全使用流程
 
