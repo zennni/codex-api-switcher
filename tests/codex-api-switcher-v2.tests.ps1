@@ -1921,6 +1921,151 @@ function Get-V2ManagedTomlTableCount([string]$ConfigPath, [string]$TablePath) {
     return @($lines | ForEach-Object { Get-CodexTomlTableHeader -Line $_ } | Where-Object { $_ -and $_.Kind -eq 'Table' -and $_.Path -eq $TablePath }).Count
 }
 
+function Get-V2MarkedTextSpan {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][string]$StartMarker,
+        [Parameter(Mandatory = $true)][string]$EndMarker
+    )
+    $start = $Text.IndexOf($StartMarker, [StringComparison]::Ordinal)
+    Assert-V2 ($start -ge 0) "missing multiline fixture start marker: $StartMarker"
+    $end = $Text.IndexOf($EndMarker, $start, [StringComparison]::Ordinal)
+    Assert-V2 ($end -ge 0) "missing multiline fixture end marker: $EndMarker"
+    $end += $EndMarker.Length
+    if ($Text.Substring($end).StartsWith("`r`n", [StringComparison]::Ordinal)) { $end += 2 }
+    elseif ($end -lt $Text.Length -and $Text[$end] -eq "`n") { $end++ }
+    else { throw "ASSERT: multiline fixture end marker has no line ending: $EndMarker" }
+    return $Text.Substring($start, $end - $start)
+}
+
+function Assert-V2MultilineTomlKindSurvivesEveryProviderTransition {
+    param([Parameter(Mandatory = $true)][ValidateSet('Basic','Literal')][string]$Kind)
+    $newline = "`r`n"
+    $assignmentStart = "# multiline-$($Kind.ToLowerInvariant())-assignment-start"
+    $assignmentEnd = "# multiline-$($Kind.ToLowerInvariant())-assignment-end"
+    $headerStart = "# multiline-$($Kind.ToLowerInvariant())-header-start"
+    $headerEnd = "# multiline-$($Kind.ToLowerInvariant())-header-end"
+
+    if ($Kind -eq 'Basic') {
+        $assignmentLines = @(
+            $assignmentStart,
+            'basic_assignment = """opening basic content with \"quoted\" text and \\backslash',
+            'model = "embedded-basic-model"',
+            'model_provider = "embedded-basic-provider"',
+            'model_catalog_json = "embedded-basic-catalog.json"',
+            'closing basic assignment content""" # outside basic comment contains """',
+            $assignmentEnd
+        )
+        $headerLines = @(
+            $headerStart,
+            'basic_header = """opening basic header content with \\path and \"quote\"',
+            'model = "embedded-basic-header-model"',
+            'model_provider = "embedded-basic-header-provider"',
+            'model_catalog_json = "embedded-basic-header-catalog.json"',
+            '[table]',
+            'closing basic header content""" # outside basic header comment contains """',
+            $headerEnd
+        )
+    }
+    else {
+        $assignmentLines = @(
+            $assignmentStart,
+            "literal_assignment = '''opening literal content with # text and `"quotes`"",
+            'model = "embedded-literal-model"',
+            'model_provider = "embedded-literal-provider"',
+            'model_catalog_json = "embedded-literal-catalog.json"',
+            "closing literal assignment content''' # outside literal comment contains '''",
+            $assignmentEnd
+        )
+        $headerLines = @(
+            $headerStart,
+            "literal_header = '''opening literal header content with # text and `"quotes`"",
+            'model = "embedded-literal-header-model"',
+            'model_provider = "embedded-literal-header-provider"',
+            'model_catalog_json = "embedded-literal-header-catalog.json"',
+            '[table]',
+            "closing literal header content''' # outside literal header comment contains '''",
+            $headerEnd
+        )
+    }
+
+    foreach ($target in @('LanYi','DeepSeek','Codex')) {
+        $routeLines = if ($target -eq 'Codex') {
+            @('model = "o4-mini"', 'model_provider = "lanyi"')
+        }
+        else { @('model = "o4-mini"') }
+        $config = [string]::Join($newline, @($routeLines) + @($assignmentLines) + @('[fixture_table]') + @($headerLines) + @('enabled = true')) + $newline
+        $testHome = New-V2TestHome $config
+        try {
+            $configPath = Join-Path $testHome 'config.toml'
+            $before = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
+            $assignmentBefore = Get-V2MarkedTextSpan -Text $before -StartMarker $assignmentStart -EndMarker $assignmentEnd
+            $headerBefore = Get-V2MarkedTextSpan -Text $before -StartMarker $headerStart -EndMarker $headerEnd
+
+            Invoke-V2TargetTransition -CodexHome $testHome -Mode $target | Out-Null
+
+            $after = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
+            $headerAfter = Get-V2MarkedTextSpan -Text $after -StartMarker $headerStart -EndMarker $headerEnd
+            Assert-V2Equal $headerBefore $headerAfter "$target changed $Kind multiline header-looking content or its line endings"
+            $assignmentAfter = Get-V2MarkedTextSpan -Text $after -StartMarker $assignmentStart -EndMarker $assignmentEnd
+            Assert-V2Equal $assignmentBefore $assignmentAfter "$target changed $Kind multiline assignment-looking content or its line endings"
+        }
+        finally { Remove-Item -LiteralPath $testHome -Recurse -Force }
+    }
+}
+
+function Test-MultilineBasicStringsSurviveEveryProviderTransition {
+    Assert-V2MultilineTomlKindSurvivesEveryProviderTransition -Kind Basic
+}
+
+function Test-MultilineLiteralStringsSurviveEveryProviderTransition {
+    Assert-V2MultilineTomlKindSurvivesEveryProviderTransition -Kind Literal
+}
+
+function Test-MultilineManagedValuesAreReplacedAsWholeSpans {
+    foreach ($kind in @('Basic','Literal')) {
+        $delimiter = if ($kind -eq 'Basic') { '"""' } else { "'''" }
+        foreach ($target in @('LanYi','DeepSeek','Codex')) {
+            $marker = "obsolete-$($kind.ToLowerInvariant())-$($target.ToLowerInvariant())"
+            $configLines = @(
+                "model = $delimiter$marker-model",
+                "continued-model$delimiter",
+                "model_provider = $delimiter$marker-provider",
+                "continued-provider$delimiter",
+                "model_catalog_json = $delimiter$marker-catalog",
+                "continued-catalog$delimiter",
+                '[fixture_table]',
+                'enabled = true'
+            )
+            $testHome = New-V2TestHome ([string]::Join("`r`n", $configLines) + "`r`n")
+            try {
+                Invoke-V2TargetTransition -CodexHome $testHome -Mode $target | Out-Null
+
+                $configPath = Join-Path $testHome 'config.toml'
+                $after = [IO.File]::ReadAllText($configPath, [Text.UTF8Encoding]::new($false, $true))
+                Assert-V2 (-not $after.Contains($marker)) "$target retained an obsolete $kind multiline managed value"
+                Assert-V2 (-not $after.Contains('continued-model')) "$target retained the $kind model continuation"
+                Assert-V2 (-not $after.Contains('continued-provider')) "$target retained the $kind provider continuation"
+                Assert-V2 (-not $after.Contains('continued-catalog')) "$target retained the $kind catalog continuation"
+                Assert-CodexTomlFile -Path $configPath
+
+                $status = Get-CodexApiSwitcherStatus -CodexHome $testHome
+                $expectedProvider = if ($target -eq 'Codex') { $null } else { $target.ToLowerInvariant() }
+                Assert-V2Equal $expectedProvider $status.ModelProvider "$target provider mismatch after replacing $kind multiline managed values"
+                if ($target -eq 'DeepSeek') {
+                    Assert-V2Equal 'deepseek-v4-flash' $status.Model "$target model mismatch after replacing $kind multiline managed values"
+                    Assert-V2 ($null -ne $status.ModelCatalogJson) "$target catalog missing after replacing $kind multiline managed values"
+                }
+                else {
+                    Assert-V2 ($null -ne $status.Model) "$target model missing after replacing $kind multiline managed values"
+                    Assert-V2Equal $null $status.ModelCatalogJson "$target catalog remained after replacing $kind multiline managed values"
+                }
+            }
+            finally { Remove-Item -LiteralPath $testHome -Recurse -Force }
+        }
+    }
+}
+
 function Test-FullNinePairTransitionMatrixAndSameModeRules {
     $expected = @{
         Codex = @{ Model='o4-mini'; Provider=$null; Catalog=$null }
@@ -2164,6 +2309,9 @@ $tests = @(
     'Test-BackupCreationRejectsBackupsAncestorJunction',
     'Test-ManagedCatalogRejectsCodexHomeJunctionAncestor',
     'Test-PreflightCleanupRevalidatesAncestorChainBeforeRecursiveDelete',
+    'Test-MultilineBasicStringsSurviveEveryProviderTransition',
+    'Test-MultilineLiteralStringsSurviveEveryProviderTransition',
+    'Test-MultilineManagedValuesAreReplacedAsWholeSpans',
     'Test-FullNinePairTransitionMatrixAndSameModeRules',
     'Test-GeneratedArtifactsAreNoBomAndSecretsStayAbsent',
     'Test-LatestBackupStopsAtFirstValidNewestCandidate'

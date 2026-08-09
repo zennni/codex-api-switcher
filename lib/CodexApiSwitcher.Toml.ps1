@@ -133,9 +133,83 @@ function Test-CodexTomlTopLevelName {
     return $null -ne $assignment -and @($assignment.Segments).Count -eq 1 -and $assignment.Segments[0] -ceq $Name
 }
 
+function Test-CodexTomlLineStartsOutsideMultilineString {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Line,
+        [Parameter(Mandatory)][psobject]$State
+    )
+    $startsOutside = $null -eq $State.MultilineString
+    $multiline = $State.MultilineString
+    $singleLineQuote = [char]0
+    $escaped = $false
+    $index = 0
+    while ($index -lt $Line.Length) {
+        $ch = $Line[$index]
+        if ($multiline -eq 'Basic') {
+            if ($escaped) { $escaped = $false; $index++; continue }
+            if ($ch -eq '\') { $escaped = $true; $index++; continue }
+            if ($ch -eq '"' -and $index + 2 -lt $Line.Length -and $Line.Substring($index, 3) -ceq '"""') {
+                $multiline = $null
+                $index += 3
+                continue
+            }
+            $index++
+            continue
+        }
+        if ($multiline -eq 'Literal') {
+            if ($ch -eq "'" -and $index + 2 -lt $Line.Length -and $Line.Substring($index, 3) -ceq "'''") {
+                $multiline = $null
+                $index += 3
+                continue
+            }
+            $index++
+            continue
+        }
+        if ($singleLineQuote -eq '"') {
+            if ($escaped) { $escaped = $false; $index++; continue }
+            if ($ch -eq '\') { $escaped = $true; $index++; continue }
+            if ($ch -eq '"') { $singleLineQuote = [char]0 }
+            $index++
+            continue
+        }
+        if ($singleLineQuote -eq "'") {
+            if ($ch -eq "'") { $singleLineQuote = [char]0 }
+            $index++
+            continue
+        }
+        if ($ch -eq '#') { break }
+        if ($ch -eq '"') {
+            if ($index + 2 -lt $Line.Length -and $Line.Substring($index, 3) -ceq '"""') {
+                $multiline = 'Basic'
+                $index += 3
+                continue
+            }
+            $singleLineQuote = '"'
+            $index++
+            continue
+        }
+        if ($ch -eq "'") {
+            if ($index + 2 -lt $Line.Length -and $Line.Substring($index, 3) -ceq "'''") {
+                $multiline = 'Literal'
+                $index += 3
+                continue
+            }
+            $singleLineQuote = "'"
+            $index++
+            continue
+        }
+        $index++
+    }
+    $State.MultilineString = $multiline
+    return $startsOutside
+}
+
 function Get-CodexTomlTopLevelValue {
     param([string[]]$Lines, [string]$Name)
+    $lexicalState = [pscustomobject]@{ MultilineString = $null }
     foreach ($line in $Lines) {
+        $lineStartsOutside = Test-CodexTomlLineStartsOutsideMultilineString -Line $line -State $lexicalState
+        if (-not $lineStartsOutside) { continue }
         if (Get-CodexTomlTableHeader -Line $line) { break }
         if (-not (Test-CodexTomlTopLevelName -Line $line -Name $Name)) { continue }
         $assignment = Get-CodexTomlTopLevelAssignment -Line $line
@@ -147,12 +221,23 @@ function Get-CodexTomlTopLevelValue {
 function Set-CodexTomlTopLevelValue {
     param([string[]]$Lines, [string]$Name, [string]$Value)
     $result = [Collections.Generic.List[string]]::new(); $inside = $false; $inserted = $false
+    $lexicalState = [pscustomobject]@{ MultilineString = $null }
+    $droppingManagedMultiline = $false
     foreach ($line in $Lines) {
-        if (-not $inside -and (Get-CodexTomlTableHeader -Line $line)) {
+        $lineStartsOutside = Test-CodexTomlLineStartsOutsideMultilineString -Line $line -State $lexicalState
+        if ($droppingManagedMultiline) {
+            if ($null -eq $lexicalState.MultilineString) { $droppingManagedMultiline = $false }
+            continue
+        }
+        $header = if (-not $inside -and $lineStartsOutside) { Get-CodexTomlTableHeader -Line $line } else { $null }
+        if ($header) {
             if (-not $inserted) { $result.Add("$Name = $Value"); $inserted = $true }
             $inside = $true
         }
-        if (-not $inside -and (Test-CodexTomlTopLevelName -Line $line -Name $Name)) { continue }
+        if (-not $inside -and $lineStartsOutside -and (Test-CodexTomlTopLevelName -Line $line -Name $Name)) {
+            if ($null -ne $lexicalState.MultilineString) { $droppingManagedMultiline = $true }
+            continue
+        }
         $result.Add($line)
     }
     if (-not $inserted) { $result.Add("$Name = $Value") }
@@ -162,9 +247,19 @@ function Set-CodexTomlTopLevelValue {
 function Remove-CodexTomlTopLevelValue {
     param([string[]]$Lines, [string]$Name)
     $result = [Collections.Generic.List[string]]::new(); $inside = $false
+    $lexicalState = [pscustomobject]@{ MultilineString = $null }
+    $droppingManagedMultiline = $false
     foreach ($line in $Lines) {
-        if (-not $inside -and (Get-CodexTomlTableHeader -Line $line)) { $inside = $true }
-        if (-not $inside -and (Test-CodexTomlTopLevelName -Line $line -Name $Name)) { continue }
+        $lineStartsOutside = Test-CodexTomlLineStartsOutsideMultilineString -Line $line -State $lexicalState
+        if ($droppingManagedMultiline) {
+            if ($null -eq $lexicalState.MultilineString) { $droppingManagedMultiline = $false }
+            continue
+        }
+        if (-not $inside -and $lineStartsOutside -and (Get-CodexTomlTableHeader -Line $line)) { $inside = $true }
+        if (-not $inside -and $lineStartsOutside -and (Test-CodexTomlTopLevelName -Line $line -Name $Name)) {
+            if ($null -ne $lexicalState.MultilineString) { $droppingManagedMultiline = $true }
+            continue
+        }
         $result.Add($line)
     }
     return $result.ToArray()
@@ -186,8 +281,10 @@ function Remove-CodexTomlExactTable {
     $expectedPath = ConvertFrom-CodexTomlKeyPath -Text $ExactPath
     if (-not $expectedPath) { throw "Invalid exact TOML table path: $ExactPath" }
     $result = [Collections.Generic.List[string]]::new(); $dropping = $false
+    $lexicalState = [pscustomobject]@{ MultilineString = $null }
     foreach ($line in $Lines) {
-        $header = Get-CodexTomlTableHeader -Line $line
+        $lineStartsOutside = Test-CodexTomlLineStartsOutsideMultilineString -Line $line -State $lexicalState
+        $header = if ($lineStartsOutside) { Get-CodexTomlTableHeader -Line $line } else { $null }
         if ($header) {
             if ($dropping) { $dropping = $false }
             if ($header.Kind -eq 'Table' -and (Test-CodexTomlKeyPathSegmentsEqual -Left $header.Segments -Right $expectedPath.Segments)) { $dropping = $true; continue }
