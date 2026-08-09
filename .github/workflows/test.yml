@@ -1,0 +1,30 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  powershell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run maintained no-network suites
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suites = @(
+            '.\\tests\\codex-api-switcher.tests.ps1',
+            '.\\tests\\codex-api-switcher-hardening.tests.ps1',
+            '.\\tests\\codex-api-switcher-v2.tests.ps1'
+          )
+          foreach ($suite in $suites) {
+            powershell -NoProfile -ExecutionPolicy Bypass -File $suite
+            if ($LASTEXITCODE -ne 0) { throw "Failed: $suite" }
+          }
